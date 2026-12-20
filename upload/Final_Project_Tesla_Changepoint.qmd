@@ -71,7 +71,7 @@ We then count vehicles for every combination of model year and make. That small 
 if (file.exists("data.csv")) {
 
   # Read every column as text so IDs and zip codes keep their leading zeros
-  raw <- read.csv("export.csv", colClasses = "character", check.names = FALSE)
+  raw <- read.csv("data.csv", colClasses = "character", check.names = FALSE)
   cat("Raw data:", nrow(raw), "rows x", ncol(raw), "columns\n")
 
   clean <- raw %>%
