@@ -1,0 +1,514 @@
+---
+title: "The Rise and Fall of Tesla's Dominance"
+subtitle: "DATA 375 Final Project: a Bayesian changepoint model of Tesla's share of Washington EVs"
+author: "Vedika Agrawal, Grace Markus, Elizabeth Udovich"
+format: pdf
+editor: visual
+---
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+library(tidyverse)   # data wrangling (dplyr, tidyr) and plotting (ggplot2)
+library(rstan)       # R interface to Stan, used for MCMC in Section 5
+
+rstan_options(auto_write = TRUE)              # save the compiled Stan model so re-renders are fast
+options(mc.cores = parallel::detectCores())   # run the 4 MCMC chains in parallel
+```
+
+**How to run this file.** The only package that may need installing is `rstan` (`install.packages("rstan")`, version 2.26 or newer). Compiling the Stan model in Section 5 takes 1–2 minutes the first time.
+
+```{r}
+
+# FOR MAC users
+
+# if after installing rstan, still doesn't work then use the below technique
+
+# Restart R first (Session → Restart R), then run:
+
+#remove.packages(c("rstan", "StanHeaders"))
+#install.packages("RcppParallel")
+#install.packages(c("StanHeaders", "rstan"), repos = c("https://stan-dev.r-universe.dev", getOption("repos")))
+
+#Restart R again, then test with:
+
+#library(rstan)
+#example(stan_model, package = "rstan", run.dontrun = TRUE)
+
+#If that runs without the dyld/symbol not found error, our .qmd will too.
+
+#If it still fails, it's an issue with the command-line in mac, not in our qmd file.
+
+# FOR WINDOWS users
+
+# this is the method we found online - 1. Install the Rtools version that matches your R version. 2. install rstan and test it, if it fails, it is probably the same library error we found. 
+# if it's the same error, do the same from mac which is first restarting R, then remove rstan and StanHeaders, then reinstall them from the Stan r-universe repository.
+
+```
+
+# 1. Question
+
+**When did Tesla's share of Washington's registered electric vehicles start to decline, how fast is it declining, and how confident can we be that the decline is real rather than year-to-year noise?**
+
+# 2. Data
+
+**Source:** Washington State Department of Licensing, *Electric Vehicle Population Data*, via data.gov: <https://catalog.data.gov/dataset/electric-vehicle-population-data>. Each row of the raw file is one battery-electric or plug-in hybrid vehicle currently registered in Washington (300,142 rows × 16 columns).
+
+**Cleaning steps:**
+
+1.  Remove duplicate vehicle IDs.
+2.  Keep Washington registrations only.
+3.  Standardize make names.
+4.  Keep model years 2012–2025. Earlier years have very few cars, and 2026 models are still being sold, so their counts are incomplete.
+
+We then count vehicles for every combination of model year and make. That small table is all the analysis needs.
+
+```{r load-data}
+
+# LOAD AND CLEAN THE DATA
+
+if (file.exists("data.csv")) {
+
+  # Read every column as text so IDs and zip codes keep their leading zeros
+  raw <- read.csv("export.csv", colClasses = "character", check.names = FALSE)
+  cat("Raw data:", nrow(raw), "rows x", ncol(raw), "columns\n")
+
+  clean <- raw %>%
+    distinct(`DOL Vehicle ID`, .keep_all = TRUE) %>%     # 1. one row per vehicle
+    filter(State == "WA") %>%                            # 2. Washington only
+    mutate(model_year = as.integer(`Model Year`),        #    model year as a number
+           make = toupper(trimws(Make))) %>%             # 3. "Tesla " -> "TESLA"
+    filter(between(model_year, 2012, 2025))              # 4. complete model years only
+  cat("After cleaning:", nrow(clean), "vehicles\n")
+
+  # Count vehicles for each model year x make, and save it as a portable CSV
+  make_year <- clean %>% count(model_year, make, name = "n")
+  write.csv(make_year, "ev_make_year_counts.csv", row.names = FALSE)
+
+} else {
+  # No raw file: use the counts table produced by the same cleaning code
+  make_year <- read.csv("ev_make_year_counts.csv")
+}
+
+
+# YEARLY TABLE used by every model below:
+#   n     = all EVs of that model year
+#   y     = Teslas of that model year
+#   share = Tesla's share, y / n
+
+# NOTE: summarise() works top to bottom, so y and makes are computed BEFORE
+# n is overwritten with the yearly total; otherwise y would use the new n.
+yearly <- make_year %>%
+  group_by(model_year) %>%
+  summarise(y = sum(n[make == "TESLA"]),    # Teslas that year
+            makes = n_distinct(make),        # number of manufacturers that year
+            n = sum(n),                      # all EVs that year
+            .groups = "drop") %>%
+  mutate(share = y / n) %>%
+  select(model_year, n, y, makes, share)
+
+knitr::kable(yearly, digits = 3,
+             col.names = c("Model year", "All EVs", "Teslas", "Makes", "Tesla share"))
+```
+
+# 3. Exploratory analysis
+
+## Tesla's share over time
+
+```{r tesla-share-plot}
+#| fig-height: 3.5
+# Tesla's share of each model year: rises to about 56% in 2020, then falls
+ggplot(yearly, aes(x = model_year, y = share)) +
+  geom_line(color = "darkred", linewidth = 1) +
+  geom_point(color = "darkred", size = 2) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Tesla's share of registered EVs by model year",
+       x = "Model year", y = "Tesla share") +
+  theme_minimal()
+```
+
+## Who took Tesla's share? Breaking down the other manufacturers
+
+Our feedback suggested breaking down the non-Tesla EVs to see which manufacturers stand out. Below, we compare each make's share of 2020 models with its share of 2025 models.
+
+```{r disaggregate}
+# Share of each model year held by each make
+make_share <- make_year %>%
+  group_by(model_year) %>%
+  mutate(share = n / sum(n)) %>%
+  ungroup()
+
+# Change in share between model years 2020 and 2025, for every make.
+# A make with no 2020 cars (e.g. Rivian) gets share 0 for 2020 via values_fill.
+share_change <- make_share %>%
+  filter(model_year %in% c(2020, 2025)) %>%
+  select(model_year, make, share) %>%
+  pivot_wider(names_from = model_year, values_from = share,
+              names_prefix = "share_", values_fill = 0) %>%
+  mutate(change = share_2025 - share_2020) %>%
+  arrange(desc(change))
+
+# Biggest winners and biggest losers, in percentage points
+bind_rows(head(share_change, 8), tail(share_change, 3)) %>%
+  mutate(across(c(share_2020, share_2025, change), ~ round(100 * .x, 1))) %>%
+  knitr::kable(col.names = c("Make", "2020 share (%)", "2025 share (%)",
+                             "Change (points)"))
+```
+
+```{r rivals-plot}
+#| fig-height: 4.5
+# Shares over time for the 8 largest non-Tesla makes (by total vehicles)
+top_rivals <- make_year %>%
+  filter(make != "TESLA") %>%
+  group_by(make) %>%
+  summarise(total = sum(n)) %>%
+  slice_max(total, n = 8) %>%
+  pull(make)
+
+make_share %>%
+  filter(make %in% top_rivals) %>%
+  ggplot(aes(x = model_year, y = share)) +
+  geom_line(color = "steelblue", linewidth = 0.8) +
+  facet_wrap(~ make, ncol = 4) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Share of each model year held by the 8 largest non-Tesla makes",
+       x = "Model year", y = "Share") +
+  theme_minimal()
+```
+
+**What stands out:** no single rival replaced Tesla. Its lost share was spread across many manufacturers, led by Ford, Rivian, BMW and Hyundai, while the number of makes per model year roughly doubled after 2020. Chevrolet is the other big loser: its share also fell sharply after 2020.
+
+# 4. First models: Newton–Raphson and a parametric bootstrap
+
+## 4.1 Newton–Raphson: how fast is Tesla's share falling?
+
+**Model.** From 2020 onward, the number of Teslas $y_t$ out of $n_t$ EVs is Binomial$(n_t, p_t)$, with
+
+$$p_t = p_0\, e^{-\lambda (t - 2020)},$$
+
+where $p_0$ is Tesla's observed 2020 share (held fixed, so there is one parameter) and $\lambda$ is the yearly decline rate.
+
+**Why an exponential decline is reasonable.** A share has to stay between 0 and 1. A straight-line decline would eventually predict a negative share, which is impossible. An exponential decline instead says Tesla keeps losing the *same percentage* of its share each year, so the share shrinks toward zero but never below it. That matches what we'd expect as more and more competitors enter: each year Tesla loses a similar fraction of buyers to the growing field. It also needs only one parameter, which is appropriate for six data points. A logistic curve would be the natural alternative, and the changepoint model in Section 5 is built on that logistic scale.
+
+**Newton–Raphson.** We maximize the log-likelihood $\ell(\lambda)$ by repeating $\lambda \leftarrow \lambda - \ell'(\lambda)/\ell''(\lambda)$, where, with $s_t = t - 2020$,
+
+$$\ell'(\lambda) = \sum_t s_t\left[-y_t + (n_t - y_t)\frac{p_t}{1 - p_t}\right], \qquad \ell''(\lambda) = -\sum_t (n_t - y_t)\, s_t^2 \frac{p_t}{(1 - p_t)^2}.$$
+
+```{r newton-raphson}
+# Data for 2020-2025 only
+d  <- yearly %>% filter(model_year >= 2020)
+s  <- d$model_year - 2020      # years since 2020 (0, 1, ..., 5)
+nn <- d$n                      # all EVs per year
+yy <- d$y                      # Teslas per year
+p0 <- d$share[1]               # Tesla's 2020 share, held fixed
+
+# Log-likelihood of the binomial model with exponential decay
+loglik <- function(lam) {
+  p <- p0 * exp(-lam * s)
+  sum(yy * log(p) + (nn - yy) * log(1 - p))
+}
+
+# First derivative of the log-likelihood (the "score")
+score <- function(lam) {
+  p <- p0 * exp(-lam * s)
+  sum(s * (-yy + (nn - yy) * p / (1 - p)))
+}
+
+# Second derivative of the log-likelihood (the "Hessian")
+hessian <- function(lam) {
+  p <- p0 * exp(-lam * s)
+  -sum((nn - yy) * s^2 * p / (1 - p)^2)
+}
+
+# Newton-Raphson: step by score / hessian until the step is tiny
+newton_raphson <- function(start, tol = 1e-10, max_iter = 50) {
+  lam <- start
+  for (i in 1:max_iter) {
+    step <- score(lam) / hessian(lam)
+    lam  <- lam - step
+    cat(sprintf("iteration %d: lambda = %.6f\n", i, lam))
+    if (abs(step) < tol) break
+  }
+  lam
+}
+
+lam_hat <- newton_raphson(start = 0.05)
+yearly_drop <- 1 - exp(-lam_hat)          # proportion of share lost per year
+half_life   <- log(2) / lam_hat           # years for the share to halve
+cat(sprintf("\nlambda-hat = %.3f: share shrinks %.1f%% per year, halves every %.1f years\n",
+            lam_hat, 100 * yearly_drop, half_life))
+```
+
+```{r newton-plot}
+#| fig-height: 3.5
+# Plot the log-likelihood curve and mark the Newton-Raphson maximum
+tibble(lambda = seq(0, 0.3, length.out = 300)) %>%
+  mutate(loglik = map_dbl(lambda, loglik)) %>%
+  ggplot(aes(x = lambda, y = loglik)) +
+  geom_line(color = "steelblue") +
+  geom_vline(xintercept = lam_hat, linetype = "dashed", color = "darkred") +
+  labs(title = "Log-likelihood of the decline rate, with the Newton-Raphson maximum",
+       x = "lambda (yearly decline rate)", y = "log-likelihood") +
+  theme_minimal()
+```
+
+**Caveat.** The binomial model assumes the only randomness is which cars happen to be registered. With tens of thousands of cars per year, that makes it far too confident: real shares swing much more from year to year (for example 2018 → 2019). The model in Section 5 accounts for this.
+
+## 4.2 Parametric bootstrap: could the decline just be noise?
+
+We fit one smooth trend (a straight line on the log-odds scale) to all of 2012–2025 and estimate how much the real data scatters around it ($\sigma$). Then we simulate many fake histories from that fitted model, which makes this a **parametric bootstrap**, and estimate the probability $\hat p$ that a fake history drops at least as much from 2020 to 2025 as the real data did. Its standard error is $\sqrt{\hat p(1 - \hat p)/N}$.
+
+```{r bootstrap}
+set.seed(375)                                   # reproducible simulations
+
+t_all <- yearly$model_year - 2012               # years since 2012
+logit_share <- qlogis(yearly$share)             # log-odds of Tesla's share
+
+# One smooth trend with no changepoint, fit by least squares
+trend <- lm(logit_share ~ t_all)
+fitted_trend <- fitted(trend)
+sigma <- summary(trend)$sigma                   # year-to-year scatter around the trend
+
+# The real drop we are testing
+observed_drop <- yearly$share[yearly$model_year == 2020] -
+                 yearly$share[yearly$model_year == 2025]
+i2020 <- which(yearly$model_year == 2020)
+i2025 <- which(yearly$model_year == 2025)
+
+# Simulate N fake histories and return the share that drop at least as much
+simulate_prob <- function(N) {
+  noise <- matrix(rnorm(N * length(t_all), 0, sigma), nrow = N)  # one row per history
+  fake  <- plogis(sweep(noise, 2, fitted_trend, "+"))            # trend + noise -> shares
+  drops <- fake[, i2020] - fake[, i2025]
+  mean(drops >= observed_drop)
+}
+
+boot <- tibble(N = c(100, 1000, 10000, 100000)) %>%
+  mutate(p_hat = map_dbl(N, simulate_prob),
+         SE = sqrt(p_hat * (1 - p_hat) / N))
+p_noise <- boot$p_hat[nrow(boot)]               # most precise estimate
+knitr::kable(boot, digits = 4)
+```
+
+A drop this large happens in only about `r round(100 * p_noise, 1)`% of the simulated histories, so the decline is unlikely to be noise around a single smooth trend. That motivates looking for a changepoint.
+
+# 5. Bayesian changepoint model with MCMC (rstan)
+
+## 5.1 The model
+
+Tesla's share follows one trend up to a changepoint year $\tau$ and a different trend after it, on the log-odds scale:
+
+$$\text{logit}(\mu_t) = a + b_1 (t - 2012) + (b_2 - b_1)\max(0,\, t - \tau).$$
+
+So the slope is $b_1$ before $\tau$ and $b_2$ after, with no jump at $\tau$.
+
+**Likelihood.** To fix the overconfidence from Section 4.1, we use a **beta-binomial** instead of a binomial. It adds year-to-year variation controlled by $\phi$, where a smaller $\phi$ means more variation:
+
+$$y_t \sim \text{BetaBinomial}\big(n_t,\; \mu_t\phi,\; (1 - \mu_t)\phi\big).$$
+
+**Priors** (weakly informative):
+
+-   $a \sim N(0, 2)$
+-   $b_1, b_2 \sim N(0, 1)$
+-   $\phi \sim \text{Gamma}(2, 0.05)$, which has mean 40
+-   $\tau$ uniform over 2014–2023, so each side of the change has at least two years
+
+## 5.2 Deep dive: sampling a discrete changepoint with Hamiltonian Monte Carlo
+
+Stan's sampler (Hamiltonian Monte Carlo) uses gradients, so every parameter must be continuous, but $\tau$ is a whole year. We handle this by **marginalizing** $\tau$, that is, summing it out of the likelihood:
+
+$$p(y \mid a, b_1, b_2, \phi) = \sum_{k=1}^{K} p(\tau = \tau_k)\, p(y \mid a, b_1, b_2, \phi, \tau_k).$$
+
+In code, `lp[k]` holds the log of each term, and `log_sum_exp(lp)` adds them on the log scale without numerical underflow. After sampling, `softmax(lp)` turns those terms back into the posterior probability of each year, and `categorical_rng` draws a changepoint year for every MCMC iteration. This gives the full posterior of $\tau$ even though HMC never samples it directly.
+
+```{r stan-model}
+
+# STAN MODEL: beta-binomial changepoint model with tau marginalized out.
+# Comments inside the Stan code use //.
+
+changepoint_code <- "
+data {
+  int<lower=1> T;                  // number of model years
+  array[T] int<lower=0> n;         // all EVs per model year
+  array[T] int<lower=0> y;         // Teslas per model year
+  vector[T] year;                  // the model years
+  int<lower=1> K;                  // number of candidate changepoint years
+  vector[K] tau_cand;              // the candidate years
+}
+parameters {
+  real a;                          // log-odds of Tesla's share in 2012
+  real b1;                         // yearly slope before the changepoint
+  real b2;                         // yearly slope after the changepoint
+  real<lower=0> phi;               // concentration: smaller = more year-to-year variation
+}
+transformed parameters {
+  // lp[k] = log( P(tau = k) * P(data | parameters, tau = k) )
+  vector[K] lp;
+  for (k in 1:K) {
+    lp[k] = -log(K);               // uniform prior over candidate years
+    for (t in 1:T) {
+      real mu = inv_logit(a + b1 * (year[t] - 2012)
+                          + (b2 - b1) * fmax(0, year[t] - tau_cand[k]));
+      lp[k] += beta_binomial_lpmf(y[t] | n[t], mu * phi, (1 - mu) * phi);
+    }
+  }
+}
+model {
+  a ~ normal(0, 2);
+  b1 ~ normal(0, 1);
+  b2 ~ normal(0, 1);
+  phi ~ gamma(2, 0.05);
+  target += log_sum_exp(lp);       // tau summed out of the likelihood
+}
+generated quantities {
+  vector[K] tau_prob = softmax(lp);           // P(tau = k | parameters, data)
+  int tau_idx = categorical_rng(tau_prob);    // draw a changepoint for this iteration
+  real tau = tau_cand[tau_idx];
+  vector[T] mu_hat;                           // fitted underlying share
+  array[T] int y_rep;                         // simulated Tesla counts, for checking fit
+  for (t in 1:T) {
+    mu_hat[t] = inv_logit(a + b1 * (year[t] - 2012)
+                          + (b2 - b1) * fmax(0, year[t] - tau));
+    y_rep[t] = beta_binomial_rng(n[t], mu_hat[t] * phi, (1 - mu_hat[t]) * phi);
+  }
+}
+"
+
+# Compile once (takes 1-2 minutes)
+cp_model <- stan_model(model_code = changepoint_code)
+```
+
+## 5.3 Fitting with MCMC
+
+```{r fit}
+tau_cand <- 2014:2023    # candidate changepoint years
+
+# Data passed to Stan (names must match the data block above)
+stan_data <- list(T = nrow(yearly), n = yearly$n, y = yearly$y,
+                  year = yearly$model_year, K = length(tau_cand),
+                  tau_cand = tau_cand)
+
+# 4 chains x 2000 iterations; the first 1000 of each are warm-up (burn-in)
+fit <- sampling(cp_model, data = stan_data, chains = 4, iter = 2000,
+                warmup = 1000, seed = 375, refresh = 0)
+```
+
+## 5.4 Convergence checks
+
+We check three things. $\hat R$ compares the chains with each other and should be below 1.01. The effective sample size (`n_eff`) says how many independent draws the correlated MCMC draws are worth, and should be in the hundreds or more. There should also be no divergent transitions, which would mean the sampler struggled.
+
+```{r diagnostics}
+pars <- c("a", "b1", "b2", "phi")
+diag <- summary(fit, pars = pars)$summary
+knitr::kable(diag[, c("mean", "2.5%", "97.5%", "n_eff", "Rhat")], digits = 3)
+cat("Divergent transitions:", get_num_divergent(fit), "\n")
+```
+
+```{r traceplot}
+#| fig-height: 4.5
+# The 4 chains should overlap like "fuzzy caterpillars" if they agree
+traceplot(fit, pars = pars, inc_warmup = FALSE) +
+  labs(title = "Trace plots of the 4 chains")
+```
+
+## 5.5 Results
+
+```{r tau-posterior}
+#| fig-height: 3.5
+draws <- rstan::extract(fit)      # all post-warm-up draws, as R arrays
+
+# Posterior probability of each changepoint year (average over all draws)
+tau_post <- tibble(year = tau_cand, prob = colMeans(draws$tau_prob))
+tau_best <- tau_post$year[which.max(tau_post$prob)]
+knitr::kable(filter(tau_post, prob > 0.005), digits = 3,
+             col.names = c("Changepoint year", "Posterior probability"))
+
+ggplot(tau_post, aes(x = factor(year), y = prob)) +
+  geom_col(fill = "darkred") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "When did Tesla's trend turn? Posterior probability by year",
+       x = "Changepoint year", y = "Posterior probability") +
+  theme_minimal()
+```
+
+```{r slopes}
+# Slopes before and after the change, and the probability the decline is real
+p_decline <- mean(draws$b2 < 0)
+tibble(quantity = c("Slope before change (b1)", "Slope after change (b2)"),
+       mean = c(mean(draws$b1), mean(draws$b2)),
+       lower_95 = c(quantile(draws$b1, 0.025), quantile(draws$b2, 0.025)),
+       upper_95 = c(quantile(draws$b1, 0.975), quantile(draws$b2, 0.975))) %>%
+  knitr::kable(digits = 3)
+cat(sprintf("P(Tesla's share is declining after the change) = %.3f\n", p_decline))
+```
+
+```{r fit-plot}
+#| fig-height: 4
+# Model fit: darker band = 95% interval for the underlying share;
+# lighter band = where observed shares should fall, including yearly swings
+share_rep <- sweep(draws$y_rep, 2, yearly$n, "/")     # simulated counts -> shares
+bands <- yearly %>%
+  mutate(mu_med = apply(draws$mu_hat, 2, median),
+         mu_lo  = apply(draws$mu_hat, 2, quantile, 0.025),
+         mu_hi  = apply(draws$mu_hat, 2, quantile, 0.975),
+         rep_lo = apply(share_rep, 2, quantile, 0.025),
+         rep_hi = apply(share_rep, 2, quantile, 0.975))
+
+ggplot(bands, aes(x = model_year)) +
+  geom_ribbon(aes(ymin = rep_lo, ymax = rep_hi), fill = "darkred", alpha = 0.15) +
+  geom_ribbon(aes(ymin = mu_lo, ymax = mu_hi), fill = "darkred", alpha = 0.35) +
+  geom_line(aes(y = mu_med), color = "darkred", linewidth = 1) +
+  geom_point(aes(y = share), size = 2) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Changepoint model fit to Tesla's share",
+       subtitle = "Points: observed. Bands: 95% model intervals",
+       x = "Model year", y = "Tesla share") +
+  theme_minimal()
+```
+
+# 6. Validation: can the model find a changepoint we planted?
+
+Before trusting the result, we test the model on fake data where we know the right answer. We keep the real yearly totals $n_t$ but generate Tesla counts with a known changepoint in 2020 and known slopes. If the method works, the posterior should concentrate on 2020, and the 95% intervals should contain the true values.
+
+```{r validation}
+set.seed(375)
+truth <- list(a = -2, b1 = 0.3, b2 = -0.3, phi = 40, tau = 2020)
+
+# True underlying share for each year
+mu_true <- plogis(truth$a + truth$b1 * (yearly$model_year - 2012) +
+                  (truth$b2 - truth$b1) * pmax(0, yearly$model_year - truth$tau))
+
+# Beta-binomial draw: a random share per year, then a binomial count
+p_year <- rbeta(nrow(yearly), mu_true * truth$phi, (1 - mu_true) * truth$phi)
+y_fake <- rbinom(nrow(yearly), yearly$n, p_year)
+
+# Refit the same compiled model to the fake counts
+fake_fit <- sampling(cp_model, data = modifyList(stan_data, list(y = y_fake)),
+                     chains = 4, iter = 2000, warmup = 1000, seed = 1, refresh = 0)
+fake <- rstan::extract(fake_fit)
+
+# Did the posterior find 2020?
+tibble(year = tau_cand, prob = colMeans(fake$tau_prob)) %>%
+  filter(prob > 0.005) %>%
+  knitr::kable(digits = 3, col.names = c("Changepoint year", "Posterior probability"))
+
+# Do the 95% intervals contain the true slopes?
+tibble(parameter = c("b1", "b2"),
+       true_value = c(truth$b1, truth$b2),
+       lower_95 = c(quantile(fake$b1, 0.025), quantile(fake$b2, 0.025)),
+       upper_95 = c(quantile(fake$b1, 0.975), quantile(fake$b2, 0.975))) %>%
+  mutate(covered = true_value >= lower_95 & true_value <= upper_95) %>%
+  knitr::kable(digits = 3)
+```
+
+# 7. Conclusions
+
+-   **When:** the most likely changepoint is **`r tau_best`**, with posterior probability `r round(max(tau_post$prob), 2)`. Tesla's share rose until about then and has fallen since.
+-   **How fast:** from 2020 on, Tesla's share shrank by about **`r round(100 * yearly_drop)`% per year** (Newton–Raphson), so at that rate it halves roughly every `r round(half_life, 1)` years.
+-   **How sure:** after allowing for real year-to-year swings, the posterior probability that Tesla's share is declining after the change is **`r round(p_decline, 3)`**. The parametric bootstrap agrees: a drop as large as 2020 → 2025 happens only about `r round(100 * p_noise, 1)`% of the time under a single smooth trend.
+-   **Who gained:** Tesla's lost share went to many manufacturers rather than one rival, led by Ford, Rivian, BMW and Hyundai, as the number of makes per model year roughly doubled.
+-   **Limitations:**
+    -   The data counts cars registered today, not yearly sales, so older model years are undercounted.
+    -   The model allows only one changepoint and straight-line trends on the log-odds scale.
+    -   Model year 2026 is excluded because those cars are still being sold.
